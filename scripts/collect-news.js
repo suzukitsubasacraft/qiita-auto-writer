@@ -111,4 +111,12 @@ async function collectNews() {
 
 }
 
-collectNews().catch(console.error);
+collectNews()
+  .then(() => {
+    console.log("RSS収集処理が正常終了しました");
+    process.exit(0);
+  })
+  .catch(error => {
+    console.error("RSS収集エラー:", error);
+    process.exit(1);
+  });
