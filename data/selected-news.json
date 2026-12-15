@@ -1,0 +1,42 @@
+[
+  {
+    "source": ".NET",
+    "title": "Serve open models with vLLM, .NET, and Aspire",
+    "url": "https://devblogs.microsoft.com/dotnet/vllm-dotnet-aspire/",
+    "published": "2026-12-09T18:05:00.000Z",
+    "summary": "Learn what vLLM is, run open models in a .NET AI chat app with Aspire, read scanned PDFs with a vision-language model, and deploy it all to Azure Container Apps serverless GPUs.\nThe post Serve open models with vLLM, .NET, and Aspire appeared first on .NET Blog.",
+    "score": 7
+  },
+  {
+    "source": ".NET",
+    "title": ".NET and .NET Framework December 2026 servicing updates",
+    "url": "https://devblogs.microsoft.com/dotnet/dotnet-and-dotnet-framework-december-2026-servicing-updates/",
+    "published": "2026-12-08T22:35:06.000Z",
+    "summary": "The December 8, 2026 servicing updates for .NET 10 and .NET 11 include security and non-security fixes. This post brings together the security advisories, release notes, and download links for this month’s updates, along with resources for .NET Framework servicing.  Note: .NET 8 and .NET 9 reached end of support on November 10, 2026, and […]\nThe post .NET and .NET Framework December 2026 servicing updates appeared first on .NET Blog.",
+    "score": 7
+  },
+  {
+    "source": "GitHub",
+    "title": "Update on the May 2026 GitHub security incident",
+    "url": "https://blog.github.com/security/update-on-the-may-2026-github-security-incident/",
+    "published": "2026-12-10T22:01:44.000Z",
+    "summary": "We have completed our review of this incident. In this post, we’re sharing the root cause, impact, and what we’re changing.\nThe post Update on the May 2026 GitHub security incident appeared first on The GitHub Blog.",
+    "score": 3
+  },
+  {
+    "source": "GitHub",
+    "title": "12 years of the GitHub Security Bug Bounty program",
+    "url": "https://blog.github.com/security/2026-12-10-12-years-of-the-github-security-bug-bounty-program/",
+    "published": "2026-12-09T17:01:50.000Z",
+    "summary": "2026 was a year of change for our bug bounty program. From our highest bounty ever to a restructured program built around the researchers we work with most, here's a look back at what we accomplished together.\nThe post 12 years of the GitHub Security Bug Bounty program appeared first on The GitHub Blog.",
+    "score": 3
+  },
+  {
+    "source": "GitHub",
+    "title": "Secure your repository in two minutes with gh secure",
+    "url": "https://blog.github.com/security/secure-your-repository-in-two-minutes-gh-secure/",
+    "published": "2026-12-08T20:06:26.000Z",
+    "summary": "Meet gh secure, a free command line extension that turns on the core security settings for a public repository in one pass.\nThe post Secure your repository in two minutes with gh secure appeared first on The GitHub Blog.",
+    "score": 3
+  }
+]
