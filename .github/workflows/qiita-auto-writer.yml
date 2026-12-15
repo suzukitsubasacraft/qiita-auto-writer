@@ -1,0 +1,73 @@
+name: Qiita Auto Writer
+
+on:
+  schedule:
+    # 毎週月曜日 6:00 JST
+    - cron: '0 6 * * 1'
+      timezone: 'Asia/Tokyo'
+
+    # 毎週金曜日 6:00 JST
+    - cron: '0 6 * * 5'
+      timezone: 'Asia/Tokyo'
+
+  # GitHub画面から手動実行可能
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同時実行による重複投稿を防止
+concurrency:
+  group: qiita-auto-writer
+  cancel-in-progress: false
+
+jobs:
+  generate-and-publish:
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 15
+
+    steps:
+      # ① GitHubからソースコード取得
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ② Node.jsセットアップ
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      # ③ npmパッケージのインストール
+      - name: Install dependencies
+        run: npm ci
+
+      # ④ RSSニュース取得
+      - name: Collect IT news
+        run: node scripts/collect-news.js
+
+      # ⑤ ニュース選定
+      - name: Select important news
+        run: node scripts/select-news.js
+
+      # ⑥ OpenAIで記事生成
+      - name: Generate Qiita article
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: node scripts/generate-article.js
+
+      # ⑦ 生成したMarkdownを保存
+      - name: Upload generated article
+        uses: actions/upload-artifact@v4
+        with:
+          name: qiita-article-${{ github.run_id }}
+          path: drafts/*.md
+          retention-days: 30
+          if-no-files-found: error
+
+      # ⑧ Qiitaへ限定共有投稿
+      - name: Publish private Qiita article
+        env:
+          QIITA_TOKEN: ${{ secrets.QIITA_TOKEN }}
+        run: node scripts/publish-qiita.js
