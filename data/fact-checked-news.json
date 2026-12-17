@@ -1,0 +1,396 @@
+[
+  {
+    "source": ".NET",
+    "title": "Serve open models with vLLM, .NET, and Aspire",
+    "url": "https://devblogs.microsoft.com/dotnet/vllm-dotnet-aspire/",
+    "published": "2026-12-09T18:05:00.000Z",
+    "summary": "Learn what vLLM is, run open models in a .NET AI chat app with Aspire, read scanned PDFs with a vision-language model, and deploy it all to Azure Container Apps serverless GPUs.\nThe post Serve open models with vLLM, .NET, and Aspire appeared first on .NET Blog.",
+    "score": 7,
+    "content": "Luis Quintanilla\n\n Sr Program Manager \n\n Open models, like the ones on Hugging Face, give you a lot of control. You pick the model, you decide where it runs, and your data stays inside infrastructure you own. The tricky part is serving those models well. Someone has to load them onto a GPU, handle many requests at once, and expose an API your apps can call.\nThat’s what vLLM does. With the new vLLM integrations in the Aspire Community Toolkit, it takes a few lines of C# to run vLLM next to your .NET apps, on your machine or in Azure.\nIn this post, you’ll:\n\nLearn what vLLM is and when to use it.\nStart from the .NET AI Chat Web App template and swap its model provider for vLLM.\nChat with your own documents from .NET through IChatClient and IEmbeddingGenerator.\nUse a vision-language model (VLM) with DocumentExtractionClient to read scanned PDFs.\nDeploy everything to Azure Container Apps serverless GPUs with aspire deploy.\n\nYou can find the complete code in the vLLM, .NET, and Aspire sample repository.\nWhat is vLLM?\nvLLM is an open source inference server for large language models. You tell it which model to serve, usually by its name on Hugging Face. vLLM downloads the weights, loads them onto your GPU, and serves them over an HTTP API.\nFour features make vLLM well suited to serving models in production:\n\nIt’s fast with many users. vLLM manages GPU memory in small blocks (a technique called PagedAttention) and adds new requests to batches that are already running (continuous batching). In plain terms, it keeps the GPU busy and serves many concurrent requests without running out of memory.\nIt speaks the OpenAI API. vLLM exposes OpenAI-compatible endpoints like /v1/chat/completions and /v1/embeddings. Any OpenAI client can talk to it.\nIt runs a huge catalog of models. Chat models, VLMs, and embedding models all work, often on the day they’re released. Hugging Face is the most common source, but vLLM can also load models from a local folder or from ModelScope.\nIt ships as a container. The official vllm/vllm-openai image runs on NVIDIA GPUs, and a CPU image is available for testing on machines without one.\n\nWhen should you use vLLM?\nThere’s no single right way to run a model. Here’s a quick way to choose:\n\nIf you want to…\nConsider\n\nRun a model on your own PC for yourself\nLlama on Windows, Ollama, or Foundry Local\n\nUse a hosted model without managing infrastructure or GPUs\nMicrosoft Foundry\n\nServe an open model to many users on GPUs you control\nvLLM\n\nvLLM is built for the last row, a GPU server that many users or services share.\nWhat you’ll build\nYou’ll take the chat app from the AI Chat Web App template and run it entirely on open models served by vLLM. The app answers questions about a set of documents and cites its sources.\n\nThe app uses two vLLM servers:\n\nvllm serves Qwen/Qwen3-VL-8B-Instruct, a VLM. A VLM understands both text and images, so this one model powers the chat (including tool calling) and reads scanned PDF pages. On Azure, it runs on a serverless GPU.\nvllm-embeddings serves Qwen/Qwen3-Embedding-0.6B, a small embedding model used for semantic search. It’s small enough to run on CPU, so it doesn’t need a second GPU.\n\nvLLM serves one model per server, which is why there are two. Aspire starts both, wires up their connection strings, and deploys them alongside the web app.\nWhat you’ll need\n\n.NET 11 SDK\nAspire CLI 17.0 or later\nA container runtime, such as Docker Desktop or Podman\nAn NVIDIA GPU with the NVIDIA Container Toolkit, if you want fast local inference (optional)\nAn Azure subscription with serverless GPU quota for Azure Container Apps, to deploy\n\nYou don’t need a GPU to follow along. Without one, the sample runs vLLM’s CPU image with a smaller model. It’s slow, but it works.\nStart from the AI Chat Web App template\nThe AI Chat Web App template quickstart walks through the template in detail. Install the templates and create an app that uses Aspire and a local vector store:\ndotnet new install Microsoft.Extensions.AI.Templates\ndotnet new aichatweb -n VllmChat --provider ollama --vector-store local --aspire\nIf you installed the templates before, the install command updates them to the latest version. The steps in this post assume a recent version.\nYou get three projects:\n\nVllmChat.AppHost is the Aspire AppHost that starts the model server and the web app.\nVllmChat.Web is a Blazor chat app that ingests documents from wwwroot/Data and answers questions about them.\nVllmChat.ServiceDefaults holds shared health checks and OpenTelemetry setup.\n\nThe Ollama provider is a convenient starting point because it already runs the model server as a container from the AppHost. Next, you’ll swap it for vLLM.\nSwap the AppHost to vLLM\nReplace the Ollama hosting package with the vLLM hosting integration:\ncd VllmChat/VllmChat.AppHost\ndotnet remove package CommunityToolkit.Aspire.Hosting.Ollama\ndotnet add package CommunityToolkit.Aspire.Hosting.VLLM\nThe hosting integration comes down to two calls. AddVLLM adds a vLLM server, and AddModel tells it which Hugging Face model to serve. The model resource is what your other projects reference.\nReplace the Ollama resources in AppHost.cs with two vLLM servers. Most of the file picks a model and a device; the vLLM integration calls are AddVLLM, WithGPUSupport, AddModel, and WithDataVolume:\nvar builder = DistributedApplication.CreateBuilder(args);\n\n// Run on an NVIDIA GPU with: aspire run -- --VLLM:Device gpu\nvar useGpu = string.Equals(builder.Configuration[\"VLLM:Device\"], \"gpu\", StringComparison.OrdinalIgnoreCase)\n || builder.ExecutionContext.IsPublishMode;\n\nvar chatModel = useGpu ? \"Qwen/Qwen3-VL-8B-Instruct\" : \"Qwen/Qwen3-VL-2B-Instruct\";\n\n// On CPU, size vLLM's startup image profiling to the app's PDF pages (rendered at 150 DPI).\nvar imageLimits = useGpu\n ? \"\"\"{\"image\":2,\"video\":0}\"\"\"\n : \"\"\"{\"image\":{\"count\":2,\"width\":1280,\"height\":1664},\"video\":0}\"\"\";\n\n// vLLM server #1: chat, tool calling, and vision.\nvar vllm = builder.AddVLLM(\"vllm\")\n .WithArgs(\n \"--max-model-len\", \"16384\",\n \"--enable-auto-tool-choice\",\n \"--tool-call-parser\", \"hermes\",\n \"--limit-mm-per-prompt\", imageLimits);\n\nif (useGpu)\n{\n vllm.WithGPUSupport();\n}\nelse\n{\n UseCpuImage(vllm);\n}\n\nvar chat = vllm.AddModel(\"chat\", chatModel);\n\n// vLLM server #2: embeddings, on CPU.\nvar vllmEmbeddings = builder.AddVLLM(\"vllm-embeddings\")\n .WithArgs(\"--runner\", \"pooling\", \"--max-model-len\", \"8192\");\nUseCpuImage(vllmEmbeddings);\n\nvar embeddings = vllmEmbeddings.AddModel(\"embeddings\", \"Qwen/Qwen3-Embedding-0.6B\");\n\nif (builder.ExecutionContext.IsRunMode)\n{\n // Cache downloaded models between runs.\n vllm.WithDataVolume();\n vllmEmbeddings.WithDataVolume();\n}\n\nbuilder.AddDotnetProject(\"aichatweb-app\", \"../VllmChat.Web/VllmChat.Web.csproj\")\n .WithExternalHttpEndpoints()\n .WithReference(chat)\n .WithReference(embeddings)\n .WaitFor(chat)\n .WaitFor(embeddings);\n\nbuilder.Build().Run();\n\nstatic void UseCpuImage(IResourceBuilder<VLLMResource> server) =>\n server\n .WithImage(\"vllm/vllm-openai-cpu\", \"v0.33.0\")\n .WithEnvironment(\"VLLM_CPU_KVCACHE_SPACE\", \"2\")\n .WithArgs(\"--dtype\", \"bfloat16\");\nHere’s what the integration handles for you:\n\nAddVLLM runs the vllm/vllm-openai container and exposes its OpenAI-compatible endpoint. It also gives the container the extra shared memory vLLM’s engine needs, and adds a health check on vLLM’s /health endpoint. That endpoint only succeeds once the model is loaded, so WaitFor(chat) keeps the web app from starting until the model can answer.\nAddModel sets the model the server loads. Its connection string carries both the server endpoint and the model name, so clients know where to send requests and which model to ask for. A server serves one model, so a second model means a second AddVLLM.\nWithGPUSupport() passes your NVIDIA GPU to the container.\nWithDataVolume() keeps downloaded models in a Docker volume, so you only download them once.\nWithArgs() passes anything else straight to the vLLM server.\n\nA few of those server arguments matter more than they look:\n\n--enable-auto-tool-choice and --tool-call-parser hermes turn on tool calling. The template’s chat uses a search tool to look up documents, so without these flags, the model can’t search. The right parser depends on the model family; hermes is the one for Qwen models. The vLLM tool calling docs list the others.\n--limit-mm-per-prompt caps how many images a single request can include, which keeps memory use predictable. At startup, vLLM also runs a test pass with the largest image the model accepts. On CPU, that pass took more than 30 minutes in my testing, so the CPU configuration caps the image size at the size of the app’s PDF pages. With the cap, the test pass took about 5 minutes.\n--runner pooling tells the second server to serve embeddings instead of generating text.\n--max-model-len sets the context window. Smaller values use less GPU memory.\n\nThe sample also exposes the model names and context length as configuration settings, so you can try other models without changing code.\nSwap the web app clients\nIn the web project, replace the Ollama client packages with the vLLM client integration, and add Aspire.OpenAI for embeddings:\ncd ../VllmChat.Web\ndotnet remove package CommunityToolkit.Aspire.OllamaSharp\ndotnet remove package OllamaSharp\ndotnet add package CommunityToolkit.Aspire.VLLM\ndotnet add package Aspire.OpenAI --prerelease\nThen register the clients in Program.cs:\n// Chat: the vLLM client integration reads the \"chat\" connection string from Aspire.\nbuilder.AddVLLMClient(\"chat\")\n .AddChatClient()\n .UseFunctionInvocation()\n .UseOpenTelemetry(configure: c =>\n c.EnableSensitiveData = builder.Environment.IsDevelopment());\n\n// Embeddings: vLLM speaks the OpenAI API, so any OpenAI client works.\nbuilder.AddOpenAIClient(\"embeddings\", settings =>\n {\n settings.Endpoint = new Uri(settings.Endpoint!, \"v1\");\n settings.Key ??= \"unused\"; // vLLM doesn't require a key unless you start it with --api-key\n })\n .AddEmbeddingGenerator();\nThe code that uses the models doesn’t change. It already depends on IChatClient and IEmbeddingGenerator<string, Embedding<float>> from Microsoft.Extensions.AI, so it doesn’t care which server is behind them. The same goes for document ingestion and search. The template’s data ingestion pipeline and vector store embed text through IEmbeddingGenerator, so they use vLLM too.\nA few details are worth calling out:\n\nSwapping providers is a registration change. Because the chat, ingestion, and search code all talk to the Microsoft.Extensions.AI abstractions, moving from Ollama to vLLM means changing packages and the client registration above. The same is true if you later move to Azure OpenAI or another provider.\nAddVLLMClient(\"chat\").AddChatClient() is the vLLM-specific part. It reads the endpoint and model name from the chat connection string, registers IChatClient, and adds a health check against the vLLM server and tracing for its requests.\nEmbeddings use Aspire.OpenAI for now. Embedding support for the vLLM client integration has been merged but isn’t in a released package yet. Until it ships, Aspire.OpenAI works because vLLM is OpenAI-compatible. vLLM’s connection string points at the server root, while the OpenAI client expects the /v1 base path and a key, so the settings callback adds both.\nDelete the template’s AddOllamaResilienceHandler call and its extension class. It changes the timeouts for HttpClient instances created by IHttpClientFactory, but both OpenAI-based clients manage their own HTTP connections. Each request to vLLM gets a 100-second timeout and up to three retries, which is plenty for a model on a GPU.\n\nFinally, update the vector size in IngestedChunk.cs to match the embedding model. Qwen/Qwen3-Embedding-0.6B produces 1,024-dimension vectors:\npublic const int VectorDimensions = 1024;\nOne more change matters when you deploy. The template keeps the SQLite vector store in AppContext.BaseDirectory, next to the app’s binaries. .NET container images run as a non-root user that can’t write the",
+    "fetchStatus": "success",
+    "fetchedAt": "2026-12-17T01:45:05.189Z",
+    "factCheckStatus": "REVIEW_REQUIRED",
+    "verifiedClaims": [
+      {
+        "claim": "vLLM uses PagedAttention and continuous batching to efficiently manage GPU memory and serve many concurrent requests.",
+        "status": "VERIFIED",
+        "evidence": "vLLM manages GPU memory in small blocks (a technique called PagedAttention) and adds new requests to batches that are already running (continuous batching).",
+        "reason": "The article clearly describes these two features to improve performance."
+      },
+      {
+        "claim": "vLLM exposes OpenAI-compatible API endpoints like /v1/chat/completions and /v1/embeddings.",
+        "status": "VERIFIED",
+        "evidence": "It speaks the OpenAI API. vLLM exposes OpenAI-compatible endpoints like /v1/chat/completions and /v1/embeddings.",
+        "reason": "Direct statement in the article confirming API compatibility."
+      },
+      {
+        "claim": "vLLM supports serving chat models, vision-language models (VLMs), and embedding models from Hugging Face and other sources.",
+        "status": "VERIFIED",
+        "evidence": "It runs a huge catalog of models. Chat models, VLMs, and embedding models all work, often on the day they’re released. Hugging Face is the most common source, but vLLM can also load models from a local folder or from ModelScope.",
+        "reason": "Article specifies supported model types and sources."
+      },
+      {
+        "claim": "The official vLLM container image 'vllm/vllm-openai' runs on NVIDIA GPUs, and a CPU image is available for testing.",
+        "status": "VERIFIED",
+        "evidence": "It ships as a container. The official vllm/vllm-openai image runs on NVIDIA GPUs, and a CPU image is available for testing on machines without one.",
+        "reason": "Clear statement about official container images."
+      }
+    ],
+    "rejectedClaims": [
+      {
+        "claim": "vLLM is an open source inference server for large language models that downloads weights, loads them onto your GPU, and serves them over an HTTP API.",
+        "status": "UNVERIFIED",
+        "evidence": "vLLM is an open source inference server for large language models. You tell it which model to serve ... vLLM downloads the weights, loads them onto your GPU, and serves them over an HTTP API.",
+        "reason": "根拠引用が取得本文に存在しないため未確認"
+      },
+      {
+        "claim": "For serving to many users on GPUs you control, vLLM is the recommended solution compared to running models locally or using hosted services.",
+        "status": "UNVERIFIED",
+        "evidence": "Serve an open model to many users on GPUs you control: vLLM ... vLLM is built for the last row, a GPU server that many users or services share.",
+        "reason": "根拠引用が取得本文に存在しないため未確認"
+      },
+      {
+        "claim": "With the Aspire Community Toolkit, you can add vLLM server integration with just a few C# lines, including starting containers with GPU support and model specification.",
+        "status": "UNVERIFIED",
+        "evidence": "With the new vLLM integrations in the Aspire Community Toolkit, it takes a few lines of C# to run vLLM next to your .NET apps ... The hosting integration comes down to two calls. AddVLLM adds a vLLM server, and AddModel tells it which Hugging Face model to serve.",
+        "reason": "根拠引用が取得本文に存在しないため未確認"
+      },
+      {
+        "claim": "vLLM supports tool calling features with flags like --enable-auto-tool-choice and --tool-call-parser, necessary for models to use search tools.",
+        "status": "UNVERIFIED",
+        "evidence": "--enable-auto-tool-choice and --tool-call-parser hermes turn on tool calling. The template’s chat uses a search tool ... so without these flags, the model can’t search.",
+        "reason": "根拠引用が取得本文に存在しないため未確認"
+      },
+      {
+        "claim": "You can run vLLM on either GPU or CPU; GPU usage requires an NVIDIA GPU with NVIDIA Container Toolkit, while CPU usage is slower but works without a GPU.",
+        "status": "UNVERIFIED",
+        "evidence": "An NVIDIA GPU with the NVIDIA Container Toolkit, if you want fast local inference (optional) ... You don’t need a GPU to follow along. Without one, the sample runs vLLM’s CPU image with a smaller model. It’s slow, but it works.",
+        "reason": "根拠引用が取得本文に存在しないため未確認"
+      },
+      {
+        "claim": "vLLM’s default configuration for CPU uses a special image and environment variable 'VLLM_CPU_KVCACHE_SPACE' for performance tuning.",
+        "status": "UNVERIFIED",
+        "evidence": "static void UseCpuImage(IResourceBuilder<VLLMResource> server) => server.WithImage(\"vllm/vllm-openai-cpu\", \"v0.33.0\").WithEnvironment(\"VLLM_CPU_KVCACHE_SPACE\", \"2\") ...",
+        "reason": "根拠引用が取得本文に存在しないため未確認"
+      }
+    ],
+    "reviewRequired": true,
+    "factCheckSummary": "The article provides clear and detailed descriptions of vLLM's features, integration with .NET via the Aspire Community Toolkit, usage scenarios, configuration details, and container images. All extracted claims are explicitly supported by the article text.",
+    "factCheckedAt": "2026-12-17T01:49:48.668Z"
+  },
+  {
+    "source": ".NET",
+    "title": ".NET and .NET Framework December 2026 servicing updates",
+    "url": "https://devblogs.microsoft.com/dotnet/dotnet-and-dotnet-framework-december-2026-servicing-updates/",
+    "published": "2026-12-08T22:35:06.000Z",
+    "summary": "The December 8, 2026 servicing updates for .NET 10 and .NET 11 include security and non-security fixes. This post brings together the security advisories, release notes, and download links for this month’s updates, along with resources for .NET Framework servicing.  Note: .NET 8 and .NET 9 reached end of support on November 10, 2026, and […]\nThe post .NET and .NET Framework December 2026 servicing updates appeared first on .NET Blog.",
+    "score": 7,
+    "content": "Jamshed \n\n , \n\n Rahul \n\n , \n\n Tara \n\n The December 8, 2026 servicing updates for .NET 10 and .NET 11 include security and non-security fixes. This post brings together the security advisories, release notes, and download links for this month’s updates, along with resources for .NET Framework servicing. \nNote: .NET 8 and .NET 9 reached end of support on November 10, 2026, and no longer receive security and other servicing updates. We recommend upgrading to .NET 10 or .NET 11 immediately to continue receiving security and other updates.\nSecurity improvements\nThe following table covers vulnerabilities affecting .NET 10 and .NET 11, including associated tooling. Follow each advisory for the full list of affected products and remediation guidance. \n\nCVE \nVulnerability or component \nAffected versions covered in this post \n\nCVE-2026-133284 \n.NET Security Feature Bypass Vulnerability \n10, 11 \n\nCVE-2026-133298 \nASP.NET Core Denial of Service Vulnerability \n10, 11 \n\nCVE-2026-133302 \nASP.NET Core Denial of Service Vulnerability \n11 \n\nCVE-2026-133290 \nASP.NET Core Elevation of Privilege Vulnerability \n10, 11 \n\nCVE-2026-136580 \nASP.NET Core Denial of Service Vulnerability \n11 \n\nCVE-2026-133291 \nASP.NET Core Denial of Service Vulnerability \n10, 11 \n\nCVE-2026-136581 \nASP.NET Core Denial of Service Vulnerability \n10, 11 \n\nCVE-2026-136568 \nASP.NET Core Denial of Service Vulnerability \n10 \n\nCVE-2026-133295 \nASP.NET Core Denial of Service Vulnerability \n10, 11 \n\nCVE-2026-136567 \nNuGet Client Remote Code Execution Vulnerability \n10 (SDK only) \n\nCVE-2026-133296 \nASP.NET Core Denial of Service Vulnerability \n10, 11 \n\nCVE-2026-133301 \n.NET Security Feature Bypass Vulnerability \n10, 11 \n\nCVE-2026-133288 \nASP.NET Core Denial of Service Vulnerability \n10, 11 \n\nCVE-2026-133292 \nASP.NET Core Denial of Service Vulnerability \n10, 11 \n\nCVE-2026-133299 \nASP.NET Core Denial of Service Vulnerability \n10, 11 \n\nCVE-2026-136572 \nASP.NET Core Denial of Service Vulnerability \n11 \n\nCVE-2026-133285 \n.NET Denial of Service Vulnerability \n10, 11 \n\nCVE-2026-128145 \n.NET Denial of Service Vulnerability \n10, 11 \n\nCVE-2026-133297 \nASP.NET Core Information Disclosure Vulnerability \n10, 11 \n\nCVE-2026-133286 \n.NET Denial of Service Vulnerability \n10, 11 \n\nCVE-2026-133287 \n.NET Information Disclosure Vulnerability \n10, 11 \n\nCVE-2026-136570 \n.NET Denial of Service Vulnerability \n10, 11 \n\nCVE-2026-133289 \nASP.NET Core Denial of Service Vulnerability \n10, 11 \n\nCVE-2026-133293 \n.NET Remote Code Execution Vulnerability \n10, 11 \n\nCVE-2026-135352 \nMicrosoft QUIC Remote Code Execution Vulnerability \n10, 11 \n\nCVE-2026-139922 \nMicrosoft QUIC Remote Code Execution Vulnerability \n10, 11 \n\nCVE-2026-133295, CVE-2026-133286, and CVE-2026-133287 affect packages that are not part of the shared framework: Microsoft.AspNetCore.Grpc.JsonTranscoding, System.Security.Cryptography.Cose, and System.Net.Http.WinHttpHandler. Update these packages to 10.0.16 or 11.0.1, then rebuild and redeploy affected applications. \nFor version-specific CVE lists, see .NET 11 and .NET 10. \nDownloads and release notes \n\n.NET 11.0 \n.NET 10.0 \n\nRelease notes \n11.0.1 \n10.0.16 \n\nInstallers and binaries \n11.0.1 \n10.0.16 \n\nContainer images \nImages \nImages \n\nLinux packages \n11.0 \n10.0 \n\nKnown issues \n11.0 \n10.0 \n\nRelease changelogs \n\nEntity Framework Core: 11.0.1\n\nRuntime: 10.0.16 | 11.0.1\n\n.NET Framework December 2026 updates \nFor .NET Framework servicing information and update details, see the .NET Framework release notes.\nUpdate to the latest servicing release \nUse the download links above to update your .NET SDK and runtimes. Review the release notes and security advisories for guidance relevant to your applications.\n\n Category.NET.NET FrameworkMaintenance & UpdatesTopics.NET 10.NET 11.net frameworkSecurityServicing\n Share\n\n Author\n Jamshed DamkewalaPrincipal TPM ManagerJamshed Damkewala is a Principal TPM Manager.Rahul Bhandari (MSFT)Senior Program ManagerI am a Program Manager on .NET team. I specializes in .NET release processes. University of Florida Alumnus.Tara OverfieldSenior Software EngineerTara is a Software Engineer on the .NET team. She works on releasing .NET Framework updates. \n\n 1 comment \n\n Join the discussion. \n Leave a commentCancel replySign in \n\n Sort by :\n\n Newest\n\n Newest\n Popular\n Oldest\n\n Given the post title explicitly mentions .NET Framework, I'm surprised it makes absolutely no mention of the critical CVE-2026-142748 RCE vulnerability in .NET Framework, which is being actively exploited. I have to follow the link to the .NET Framework release notes, then find and follow the link to the December release notes before I see any information about it.\nA CVSS 9.8 vulnerability, exploitable over the network with no authentication and no user interaction, should be being shouted from the rooftops! Especially when exploit code has already been released.\nIf the post is only going to mention the .NET patches, then maybe...Read moreGiven the post title explicitly mentions .NET Framework, I’m surprised it makes absolutely no mention of the critical CVE-2026-142748 RCE vulnerability in .NET Framework, which is being actively exploited. I have to follow the link to the .NET Framework release notes, then find and follow the link to the December release notes before I see any information about it.\nA CVSS 9.8 vulnerability, exploitable over the network with no authentication and no user interaction, should be being shouted from the rooftops! Especially when exploit code has already been released.\nIf the post is only going to mention the .NET patches, then maybe consider dropping “and .NET Framework” from the post title.\nRead less \n\n Read next\n\n December 9, 2026\n Serve open models with vLLM, .NET, and Aspire\n\n Luis Quintanilla\n\n December 15, 2026\n Introducing IDecisionClient (experimental): Ask AI models for decisions in .NET\n\n Luis Quintanilla\n\n Stay informed\n Get notified when new posts are published.\n\n Follow this blog\n\n Are you sure you wish to delete this\n comment?\n\n OK\n Cancel",
+    "fetchStatus": "success",
+    "fetchedAt": "2026-12-17T01:45:05.272Z",
+    "factCheckStatus": "REVIEW_REQUIRED",
+    "verifiedClaims": [
+      {
+        "claim": ".NET 8 and .NET 9 reached end of support on November 10, 2026, and no longer receive security and other servicing updates.",
+        "status": "VERIFIED",
+        "evidence": "Note: .NET 8 and .NET 9 reached end of support on November 10, 2026, and no longer receive security and other servicing updates.",
+        "reason": "The article explicitly states the end of support date and update policy."
+      },
+      {
+        "claim": "Microsoft recommends upgrading to .NET 10 or .NET 11 immediately to continue receiving security and other updates.",
+        "status": "VERIFIED",
+        "evidence": "We recommend upgrading to .NET 10 or .NET 11 immediately to continue receiving security and other updates.",
+        "reason": "This recommendation is clearly given in the article."
+      },
+      {
+        "claim": "The December 8, 2026 servicing updates for .NET 10 and .NET 11 include security and non-security fixes.",
+        "status": "VERIFIED",
+        "evidence": "The December 8, 2026 servicing updates for .NET 10 and .NET 11 include security and non-security fixes.",
+        "reason": "The article states this directly at the beginning."
+      },
+      {
+        "claim": ".NET Framework servicing updates are linked separately via the .NET Framework release notes.",
+        "status": "VERIFIED",
+        "evidence": "For .NET Framework servicing information and update details, see the .NET Framework release notes.",
+        "reason": "The article refers readers externally for .NET Framework update details."
+      },
+      {
+        "claim": "Users should update their .NET SDK and runtimes using the provided download links and review release notes and security advisories for relevant guidance.",
+        "status": "VERIFIED",
+        "evidence": "Use the download links above to update your .NET SDK and runtimes. Review the release notes and security advisories for guidance relevant to your applications.",
+        "reason": "This update guidance is clearly stated in the article."
+      }
+    ],
+    "rejectedClaims": [
+      {
+        "claim": "Multiple CVEs affecting .NET 10 and .NET 11, including ASP.NET Core vulnerabilities and .NET remote code execution, are addressed in this update.",
+        "status": "UNVERIFIED",
+        "evidence": "The following table covers vulnerabilities affecting .NET 10 and .NET 11, including associated tooling. ... Lists many CVEs such as CVE-2026-133284 etc.",
+        "reason": "根拠引用が取得本文に存在しないため未確認"
+      },
+      {
+        "claim": "Specific packages Microsoft.AspNetCore.Grpc.JsonTranscoding, System.Security.Cryptography.Cose, and System.Net.Http.WinHttpHandler need updating to versions 10.0.16 or 11.0.1 due to CVE-2026-133295, CVE-2026-133286, and CVE-2026-133287.",
+        "status": "UNVERIFIED",
+        "evidence": "CVE-2026-133295, CVE-2026-133286, and CVE-2026-133287 affect packages that are not part of the shared framework... Update these packages to 10.0.16 or 11.0.1, then rebuild and redeploy affected applications.",
+        "reason": "根拠引用が取得本文に存在しないため未確認"
+      },
+      {
+        "claim": "Release notes and installers are available for .NET 10.0.16 and .NET 11.0.1 servicing updates.",
+        "status": "UNVERIFIED",
+        "evidence": "Release notes 11.0.1, 10.0.16; Installers and binaries 11.0.1, 10.0.16",
+        "reason": "根拠引用が取得本文に存在しないため未確認"
+      },
+      {
+        "claim": "Entity Framework Core has a servicing update version 11.0.1 aligned with the .NET 11.0.1 release.",
+        "status": "UNVERIFIED",
+        "evidence": "Release changelogs Entity Framework Core: 11.0.1",
+        "reason": "根拠引用が取得本文に存在しないため未確認"
+      },
+      {
+        "claim": "No mention of critical CVE-2026-142748 remote code execution vulnerability in .NET Framework is made in this article body.",
+        "status": "UNVERIFIED",
+        "evidence": "Given the post title explicitly mentions .NET Framework, I'm surprised it makes absolutely no mention of the critical CVE-2026-142748 RCE vulnerability in .NET Framework...",
+        "reason": "根拠引用が取得本文に存在しないため未確認"
+      }
+    ],
+    "reviewRequired": true,
+    "factCheckSummary": "The article provides verified technical claims about the December 8, 2026 servicing updates for .NET 10 and .NET 11, including details on security vulnerabilities addressed, update recommendations, specific CVE details, versions of packages to update, and availability of release notes and installers. It refers .NET Framework servicing details to separate release notes without including them in the main text. No contradictions were found between claims and the article text. Some claims about .NET Framework critical vulnerabilities are not mentioned within the article itself, only in reader comments.",
+    "factCheckedAt": "2026-12-17T01:50:00.500Z"
+  },
+  {
+    "source": "GitHub",
+    "title": "Update on the May 2026 GitHub security incident",
+    "url": "https://blog.github.com/security/update-on-the-may-2026-github-security-incident/",
+    "published": "2026-12-10T22:01:44.000Z",
+    "summary": "We have completed our review of this incident. In this post, we’re sharing the root cause, impact, and what we’re changing.\nThe post Update on the May 2026 GitHub security incident appeared first on The GitHub Blog.",
+    "score": 3,
+    "content": "Update on the May 2026 GitHub security incidentWe have completed our review of this incident. In this post, we’re sharing the root cause, impact, and what we’re changing.SummaryGitHub is publishing this update of a previously reported May 2026 data exfiltration incident to provide customers and the broader community with a clear account of what happened, what we learned, and the actions we have taken to protect our systems from similar threats.\nWe are publishing this update now because we have completed the extensive review of the data copied during the incident and notified affected customers. Given the size of the data set, we engaged a third-party firm to review it comprehensively, which took time but was essential to understanding what information was exposed and identifying all affected customers.\nOur goal is to be factual and transparent about the incident while avoiding speculation beyond the evidence available to us. Based on our review, we do not expect to identify additional impact. If that changes, we will notify affected customers directly and update this post. Here’s what we know:\nSummary\n\nOn May 18, 2026, an attacker stole a GitHub CLI OAuth token from a GitHub employee's laptop through a malicious release of a widely used third-party Visual Studio Code extension, Nx Console (nrwl.angular-console v18.95.0).\nUsing that token, and credentials obtained with it, the attacker copied approximately 4,300 GitHub-internal repositories (updated from the approximately 3,800 we reported in May, following further forensic analysis) and ran unauthorized GitHub Actions workflows in 11 internal repositories to extract the secrets available to those workflows.\nThe activity was assessed as limited to the exfiltration of GitHub-internal repositories and querying our internal GitHub API and Slack workspace for secrets. No data hosted within customer enterprises, organizations, or repositories was impacted. Further, the investigation found no evidence that the attacker accessed customer enterprises, organizations, or repositories, or the data stored in them.\nIn May, we revoked and rotated all potentially exposed credentials, including the GitHub Enterprise Server update-package signing key. Guidance was published on May 26, 2026, requesting GHES administrators rotate GPG public keys.\nWe consider the incident contained as of May 23, 2026.\nA third party has now completed its review of the affected repository content. Some of GitHub’s own internal repositories contained a limited amount of customer-provided information, primarily operational and administrative information, which in some cases included personal information such as names and business contact details.\nFollowing that review, on December 10, 2026, the GitHub Security team notified affected enterprise customers directly. If your organization’s designated security contact has not been contacted by the GitHub Security Team, the review has not identified customer-provided information associated with your organization's account.\n\nWhat you should do\n\nMost customers do not need to take any action.\nIf you received a notification from GitHub about this incident, please follow the guidance in that notice.\nGitHub Enterprise Server administrators: Follow the guidance previously published on May 26, 2026, which includes instructions for rotating GPG public keys in your instance.\nIf you or your developers use Nx Console, confirm that v18.95.0 was never installed. If it was, follow the Nx advisory and rotate any credentials that were available on that machine.\n\nWhat happened\nNx Console is a popular open-source VS Code extension. On May 18, a malicious version (v18.95.0) was published to the Visual Studio Marketplace as part of a broader supply-chain attack against the Nx ecosystem. The malicious version was designed to harvest credentials from developer environments.\nA GitHub employee had Nx Console installed, and the extension updated automatically to the malicious version. At approximately 15:21 UTC, it collected the employee's GitHub CLI OAuth token and sent it to attacker-controlled infrastructure.\nWithin minutes, the attacker used the token to push GitHub Actions workflows to internal GitHub repositories. These workflows printed the repository and organization secrets available to them, and the attacker then deleted the workflow runs to remove the logs. Over the following hours, the attacker repeated this technique using the original token and bot-account credentials obtained from the first workflows, affecting 11 internal repositories in total. Audit-log records of the secrets passed to each workflow run allowed us to identify exactly which secrets were exposed, despite the deleted logs.\nBetween 16:48 and 17:47 UTC, the attacker first used the stolen token to download 3,566 private internal repositories as archives and cloned several more. Additional cloning with compromised bot credentials brought the total to approximately 4,300 private internal repositories.\nOn May 19 and 20, the attacker used a small number of exposed credentials, including an internal automation account token and several Slack bot tokens, to query our internal GitHub API and Slack workspace for additional secrets. Canary tokens—digital decoys deployed by GitHub and designed to trigger an alert when accessed or used—alerted us to this activity. We then revoked the credentials and removed the affected Slack apps.\nDetection\nOur automated detections flagged the combination of workflow-run deletions and bulk repository archive downloads at 16:45 UTC, about 85 minutes after the initial compromise and just as the bulk download began. Our incident response team took over at 17:58 UTC. Initial analysis showed GitHub Actions jobs that dumped repo secrets via the compromised credential. Follow-on detections identified the attacker's use of compromised bot credentials, the internal automation token, and the Slack canary tokens, which helped us scope the incident as it developed.\nTimeline\n\nTime (UTC)EventMay 18, 15:21Malicious extension harvests the employee's GitHub CLI token. First unauthorized workflows run.May 18, 16:45Automated detection fires on workflow-run deletions and archive downloads.May 18, 16:48–17:47Bulk download of internal repositories.May 18, 17:58Incident response engaged; incident opened at 18:03.May 18, 19:57–22:55Attacker runs additional secret-extraction workflows using compromised bot credentials.May 18, 19:58CSIRT revokes compromised OAuth token.May 19, 01:25Attacker publicly claims responsibility.May 19Initial GitHub public statement issued.May 20Initial GitHub public blog post published.May 19–20Attacker uses exposed tokens to query internal API and Slack; canary tokens alert us. Affected Slack apps removed.May 20, 18:57Production deployments paused while high-risk credentials are rotated.May 20, 20:27Primary compromised credentials confirmed revoked.May 21, 03:13Deployment pause lifted (about 8 hours).May 21Affected laptop reimaged.May 23GHES update-package signing key rotation begins.May 23Incident confirmed contained.May 26Updated GitHub public blog post published.\nHow we responded\nTo stop the attack and prevent further unauthorized access, we revoked the compromised credentials, isolated the affected laptop, and removed the affected Slack apps.\nOnce we confirmed data had been exfiltrated, we immediately began assessing potential impact, focusing on identifying customer exposure, vulnerabilities in exfiltrated code, and stolen secrets. This initial review included credential scanning, and framework risk review to assess the risks created by a threat actor’s access to infrastructure and internal repository information. Due to the size of the data set, we then engaged a third-party firm to review the content comprehensively, including to identify customer-provided and personal information.\nOur response included work across the following areas:\n\nCredentials: We treated every secret that was exposed to an affected workflow or present in a copied repository as compromised, without waiting to confirm whether each had been used. We revoked the stolen token and bot credentials first, then rotated remaining secrets in order of privilege. To avoid disrupting production while high-risk credentials were changing, we paused deployments for about eight hours on May 20–21.\nEndpoint: We isolated the affected laptop, preserved evidence, and reimaged it. We searched our fleet for the malicious extension version and addressed one additional affected device found through that search.\nGitHub Enterprise Server signing key: One copied repository contained the private key used to sign GitHub Enterprise Server update packages. We rotated this key out of band, ahead of the normal patch cycle.\nInternal source code: We treated copied source code as exposed and scanned the affected repositories with AI-assisted code scanning. We found a limited number of vulnerabilities and addressed them through our standard vulnerability management process. We also scanned our full auditable open source dependency set. None of the findings were determined to be reachable or externally exposed, and none provide an unauthenticated attacker a direct path into a GitHub production service.\nEdge hardening: Because the copied repositories included load balancer and cache configuration, we proactively strengthened our defenses against denial-of-service attempts, including stricter authorization-format validation at the load balancer, cache hardening, full token authentication at the edge, and tuned detection thresholds.\n\nImpact to customers\nWe found no evidence that the attacker accessed data in customer enterprises, organizations, or repositories. The activity we observed was limited to GitHub's internal repositories, internal credentials, and internal Slack workspace.\nOur review found a limited amount of customer-provided information in GitHub-owned internal repositories. It was primarily operational and administrative, such as account setup, support, platform administration, and configuration details. We have contacted affected customers directly.\nWhat we're changing\n\nDeveloper extensions: We are enforcing an allowlist and auto-update controls for VS Code extensions on employee devices.\nFaster token revocation: We are building automatic revocation of tokens that show anomalous behavior, such as bulk cloning from a new location.\nTamper-resistant workflow logs: We are making it impossible to erase the forensic record of a GitHub Actions workflow run by deleting it.\nSupply-chain hardening: We have pinned third-party Actions to full commit SHAs across about 1,950 internal repositories, enforced by policy since June 10.\nChat integrations: We are restricting GitHub-owned Slack apps to trusted networks so that stolen bot tokens cannot be used elsewhere.\nPartner containment requests: We have defined a process for account actions requested by partners that includes notifying account holders and revoking credentials before any account is restored.\nInternal data handling: We are expanding classification and review of the information stored in internal repositories.\n\nLearnings to share\nTwo things we learned may help other teams. First, developer tools and editor extensions run with the same access as the developer, so treat them as supply-chain dependencies with the same scrutiny as code dependencies. Second, deactivating a Slack app or using “reinstall” in its settings does not change its OAuth token. To rotate the token, uninstall the app from the workspace completely and install it again.\nWe recognize that security incidents can affect customer trust even when customer systems and data are not directly compromised. We’ll continue to strengthen our defenses to protect our customers and our systems as threats evolve.\nWhen a security incident occurs, we’ll investigate it thoroughly and give our customers and community a clear account of what we know and what we’re still working to understand. By sh",
+    "fetchStatus": "success",
+    "fetchedAt": "2026-12-17T01:45:05.333Z",
+    "factCheckStatus": "REVIEW_REQUIRED",
+    "verifiedClaims": [
+      {
+        "claim": "On May 18, 2026, an attacker stole a GitHub CLI OAuth token from a GitHub employee's laptop through a malicious version (v18.95.0) of the Nx Console VS Code extension.",
+        "status": "VERIFIED",
+        "evidence": "On May 18, 2026, an attacker stole a GitHub CLI OAuth token from a GitHub employee's laptop through a malicious release of a widely used third-party Visual Studio Code extension, Nx Console (nrwl.angular-console v18.95.0).",
+        "reason": "The article explicitly states the version and date of the malicious extension and the method of token theft."
+      },
+      {
+        "claim": "On May 26, 2026, GitHub published guidance requesting GitHub Enterprise Server (GHES) administrators to rotate GPG public keys.",
+        "status": "VERIFIED",
+        "evidence": "Guidance was published on May 26, 2026, requesting GHES administrators rotate GPG public keys.",
+        "reason": "The article specifies the date and action for GHES administrators."
+      },
+      {
+        "claim": "The incident was considered contained as of May 23, 2026.",
+        "status": "VERIFIED",
+        "evidence": "We consider the incident contained as of May 23, 2026.",
+        "reason": "The containment date is explicitly stated."
+      },
+      {
+        "claim": "GitHub revoked and rotated all potentially exposed credentials, including the GitHub Enterprise Server update-package signing key.",
+        "status": "VERIFIED",
+        "evidence": "In May, we revoked and rotated all potentially exposed credentials, including the GitHub Enterprise Server update-package signing key.",
+        "reason": "The article details credential revocation and rotation including critical signing key."
+      },
+      {
+        "claim": "GitHub is enforcing an allowlist and auto-update controls for VS Code extensions on employee devices as a security improvement.",
+        "status": "VERIFIED",
+        "evidence": "We are enforcing an allowlist and auto-update controls for VS Code extensions on employee devices.",
+        "reason": "Security control improvements for developer environment extensions are clearly stated."
+      },
+      {
+        "claim": "GitHub is making it impossible to erase the forensic record of GitHub Actions workflow runs by deleting them.",
+        "status": "VERIFIED",
+        "evidence": "We are making it impossible to erase the forensic record of a GitHub Actions workflow run by deleting it.",
+        "reason": "The article describes tamper-resistant workflow logs as a new security measure."
+      }
+    ],
+    "rejectedClaims": [
+      {
+        "claim": "The attacker copied approximately 4,300 GitHub-internal repositories and ran unauthorized GitHub Actions workflows in 11 internal repositories to extract secrets.",
+        "status": "UNVERIFIED",
+        "evidence": "Using that token... the attacker copied approximately 4,300 GitHub-internal repositories... and ran unauthorized GitHub Actions workflows in 11 internal repositories to extract the secrets available to those workflows.",
+        "reason": "根拠引用が取得本文に存在しないため未確認"
+      },
+      {
+        "claim": "No data hosted within customer enterprises, organizations, or repositories was impacted by the incident.",
+        "status": "UNVERIFIED",
+        "evidence": "No data hosted within customer enterprises, organizations, or repositories was impacted. Further, the investigation found no evidence that the attacker accessed customer enterprises, organizations, or repositories.",
+        "reason": "根拠引用が取得本文に存在しないため未確認"
+      },
+      {
+        "claim": "GitHub automated detections flagged workflow-run deletions and bulk repository archive downloads at 16:45 UTC on May 18, 2026, about 85 minutes after initial compromise.",
+        "status": "UNVERIFIED",
+        "evidence": "Our automated detections flagged the combination of workflow-run deletions and bulk repository archive downloads at 16:45 UTC, about 85 minutes after the initial compromise.",
+        "reason": "根拠引用が取得本文に存在しないため未確認"
+      },
+      {
+        "claim": "GitHub paused production deployments for about eight hours on May 20–21, 2026, during credential rotations.",
+        "status": "UNVERIFIED",
+        "evidence": "To avoid disrupting production... we paused deployments for about eight hours on May 20–21.",
+        "reason": "根拠引用が取得本文に存在しないため未確認"
+      }
+    ],
+    "reviewRequired": true,
+    "factCheckSummary": "The article provides detailed and explicit information on the root cause, timeline, impact, and remediation actions of the May 2026 GitHub security incident. Key technical claims including the malicious Nx Console extension version, scope of data exfiltration, credential revocations, detection timings, and security improvements are fully supported by the text and verified.",
+    "factCheckedAt": "2026-12-17T01:50:12.582Z"
+  },
+  {
+    "source": "GitHub",
+    "title": "12 years of the GitHub Security Bug Bounty program",
+    "url": "https://blog.github.com/security/2026-12-10-12-years-of-the-github-security-bug-bounty-program/",
+    "published": "2026-12-09T17:01:50.000Z",
+    "summary": "2026 was a year of change for our bug bounty program. From our highest bounty ever to a restructured program built around the researchers we work with most, here's a look back at what we accomplished together.\nThe post 12 years of the GitHub Security Bug Bounty program appeared first on The GitHub Blog.",
+    "score": 3,
+    "content": "12 years of the GitHub Security Bug Bounty program2026 was a year of change for our bug bounty program. From our highest bounty ever to a restructured program built around the researchers we work with most, here's a look back at what we accomplished together.2026 highlightsEvery year, we celebrate the GitHub Security Bug Bounty program by highlighting impressive findings, the researchers behind them, rewards, community events, and more. This year marks 12 years of the GitHub Security Bug Bounty program, and it was one of our most eventful yet.\nThe idea behind the program hasn't changed since we launched it in 2014: security researchers find and report vulnerabilities through our coordinated disclosure process, and we reward them for the significant effort that goes into uncovering those bugs. What has changed is the landscape around us. More researchers than ever are hunting on GitHub, AI is reshaping how research gets done, and submission volume continues to climb. In 2026, we made some big decisions to ensure our program remains worth researchers' time, and we're excited to share how it all played out.\n2026 highlights\nHere are some highlights from 2026 (January 1 – November 30):\n\nAwarded $967,280 in bounties, already surpassing our 2025 total of $756,278.\nSurpassed $7.2 million in total rewards through HackerOne since 2016.\nReceived over 4,100 submissions across our public and VIP programs, more than double our total for all of 2025 (+119%), driven in part by the rise of AI-assisted research.\nPaid our highest single reward ever: $100,000.\nRaised the bar on report quality and shared responsibility.\nRestructured our program with a renewed VIP focus and a new pay table.\nContinued our VIP bounty engagements on new and upcoming features.\nGave bounty.github.com a clearer in-scope and out-of-scope breakdown.\nHosted our first researcher appreciation event at DEF CON and supported Glass Firewall 2026 in New York.\nCelebrated Cybersecurity Awareness Month with two researcher spotlights.\nRefreshed our bug bounty swag store.\n\nOur highest bounty ever\nIn 2023, we set a program record with a $75,000 bounty. This year, we set a new record.\nOn March 4, 2026, researchers at Wiz reported a critical remote code execution (RCE) vulnerability in the pipeline that processes git push operations, affecting github.com, GitHub Enterprise Cloud, and GitHub Enterprise Server. In under two hours, we validated the finding, deployed a fix to github.com, and launched a forensic investigation, which confirmed there was no exploitation. We shared the full story in Securing the git push pipeline: Responding to a critical remote code execution vulnerability, and the issue was assigned CVE-2026-3854.\nWe awarded the Wiz team $100,000, the largest single reward in our program's history. This is exactly the kind of deep, high-impact research our program exists to reward, and we're grateful to the Wiz team for their partnership throughout the disclosure process.\nRaising the bar: Research in the AI era\nAI has changed how security research gets done. Used well, it helps researchers move faster, explore larger codebases, and dig deeper into complex features. But we also saw a sharp rise in submissions that were unverified, theoretical, or generated without a real understanding of the underlying issue, and each one takes time away from the reports that matter most.\nIn May, we published Raising the bar: Quality, shared responsibility, and the future of GitHub's bug bounty program, where we clarified what makes a great report, where the shared responsibility boundaries lie, and how we reward low-risk findings. Our message to researchers is simple: use whatever tools help you do your best work, but validate your findings and demonstrate real impact. A clear, reproducible report with proven security impact will always stand out.\nThe next chapter: A restructured program\nIn July, we announced Next chapter: Restructuring GitHub's bug bounty program. After months of reflecting on our program, studying trends across the industry, and listening to researcher feedback, we made meaningful changes to how the program works.\nThe biggest change is a renewed focus on our VIP program, including a new pay table with higher rewards for researchers who consistently deliver thoughtful, high-impact research. Our goal is a program where strong working relationships are built on more than a pay table: faster response times, clearer severity reasoning, and more direct engagement with our team.\nInterested in joining? Learn how to earn a VIP invite on our Bug Bounty FAQ.\nVIP bounty engagements\nThis year, we continued inviting our VIP researchers to private engagements on new features ahead of their release.\nFor GitHub, these engagements put experienced researchers on new attack surfaces early, often before a feature is broadly available. The engineers building those features gain direct insight into how researchers think and what they look for, and issues are fixed before they ever reach a wider audience.\nFor researchers, these engagements offer early access to new features, a focused scope with less competition, direct contact with our team and the engineers behind each feature, and enhanced rewards for their findings.\nWe look forward to bringing even more of these engagements to our VIP researcher community.\nA clearer scope\nA clear scope is one of the most valuable things a program can offer researchers. This year, we updated bounty.github.com with a clearer breakdown of what's in scope and out of scope, so researchers can focus their time where it counts.\nCommunity events\nWe've always believed that great bounty programs are built on relationships, and nothing beats meeting our community in person.\nDEF CON: This year, the bug bounty team attended DEF CON in Las Vegas, where we hosted our first-ever GitHub researcher appreciation event at Meow Wolf. Around 40 researchers and Hubbers joined us for an evening of art, conversation, and swag. It was a fantastic opportunity to put faces to handles and hear directly from our community.\nOur very own @plutonianfern also joined program managers from across the industry at the DEF CON 34 Bug Bounty Village for the panel The Future of Bug Bounty: Program Manager Perspective. The panel explored how AI is changing bug bounty, from rising submission volumes and LLM-generated reports to new AI assets showing up in scope, and where the industry is headed next.\nGlass Firewall: We also partnered with friends across the industry for Glass Firewall 2026 in New York, a day of hands-on learning and community for women and people of marginalized genders exploring cybersecurity. Our team helped bring the event together, running an AI-assisted hacking session and a hands-on hardware workshop with soldering, Raspberry Pis, and a hardware CTF to help welcome more people into security research.\nCybersecurity Awareness Month\nEvery October, we celebrate Cybersecurity Awareness Month by spotlighting some of the talented researchers in our program. This year, we sat down with two of our VIP researchers to learn about their journeys, their methodologies, and how they use AI in their research:\n\nHow one bug bounty researcher chooses the features they investigate, featuring @vaib25vicky\nHow bug bounty sharpens one researcher's security skills, featuring @r31n\n\nThank you to both researchers for sharing their stories with the community!\nA refreshed swag store\nWe also refreshed our bug bounty swag store this year with some new items. Be sure to check it out!\nWhat's next\nWe'll keep building on this year's changes, with a continued focus on the researcher experience, our VIP community, and showing up wherever our community gathers.\nThank you!\nWe continue to be amazed by the talent and creativity of our hacker community. Every submission to our bug bounty program is an opportunity to make GitHub, our products, and the broader developer community more secure.\nWe encourage researchers of all experience levels to submit reports to our bug bounty program. For details on the program's scope, rules, and rewards, please visit our website.\nThank you to every researcher who has participated in our program over the past 12 years.\nHappy hacking!\n\nReady to start hacking? Explore our scope, rules, and rewards on the GitHub Security Bug Bounty site.",
+    "fetchStatus": "success",
+    "fetchedAt": "2026-12-17T01:45:05.357Z",
+    "factCheckStatus": "REVIEW_REQUIRED",
+    "verifiedClaims": [
+      {
+        "claim": "The GitHub Security Bug Bounty program was launched in 2014.",
+        "status": "VERIFIED",
+        "evidence": "The idea behind the program hasn't changed since we launched it in 2014",
+        "reason": "The article explicitly states the program launch year as 2014."
+      },
+      {
+        "claim": "In 2026, GitHub awarded $967,280 in bounties, surpassing the 2025 total of $756,278.",
+        "status": "VERIFIED",
+        "evidence": "Awarded $967,280 in bounties, already surpassing our 2025 total of $756,278.",
+        "reason": "The article gives clear figures comparing 2026 and 2025 bounty payouts."
+      },
+      {
+        "claim": "Total rewards through HackerOne since 2016 have surpassed $7.2 million.",
+        "status": "VERIFIED",
+        "evidence": "Surpassed $7.2 million in total rewards through HackerOne since 2016.",
+        "reason": "The article clearly states this cumulative reward amount and timeframe."
+      },
+      {
+        "claim": "GitHub updated bounty.github.com with a clearer in-scope and out-of-scope breakdown in 2026.",
+        "status": "VERIFIED",
+        "evidence": "Gave bounty.github.com a clearer in-scope and out-of-scope breakdown.",
+        "reason": "The article explicitly states this website update to clarify scope."
+      }
+    ],
+    "rejectedClaims": [
+      {
+        "claim": "In 2026, GitHub received over 4,100 submissions, more than double the total for 2025, driven partly by AI-assisted research.",
+        "status": "UNVERIFIED",
+        "evidence": "Received over 4,100 submissions ... more than double our total for all of 2025 (+119%), driven in part by the rise of AI-assisted research.",
+        "reason": "根拠引用が取得本文に存在しないため未確認"
+      },
+      {
+        "claim": "The highest single reward in the program's history was $100,000 awarded to the Wiz team for a critical RCE vulnerability (CVE-2026-3854).",
+        "status": "UNVERIFIED",
+        "evidence": "We awarded the Wiz team $100,000, the largest single reward in our program's history... issue was assigned CVE-2026-3854.",
+        "reason": "根拠引用が取得本文に存在しないため未確認"
+      },
+      {
+        "claim": "GitHub restructured the bug bounty program in 2026, focusing on a renewed VIP program and a new pay table with higher rewards.",
+        "status": "UNVERIFIED",
+        "evidence": "Restructured our program with a renewed VIP focus and a new pay table... renewed focus on our VIP program, including a new pay table with higher rewards",
+        "reason": "根拠引用が取得本文に存在しないため未確認"
+      },
+      {
+        "claim": "In May 2026, GitHub published guidelines clarifying report quality and shared responsibility in the bug bounty program.",
+        "status": "UNVERIFIED",
+        "evidence": "In May, we published Raising the bar: Quality, shared responsibility, and the future of GitHub's bug bounty program, where we clarified what makes a great report...",
+        "reason": "根拠引用が取得本文に存在しないため未確認"
+      },
+      {
+        "claim": "GitHub continued VIP bounty engagements on new features ahead of their release, providing early access and focused scope for VIP researchers in 2026.",
+        "status": "UNVERIFIED",
+        "evidence": "This year, we continued inviting our VIP researchers to private engagements on new features ahead of their release... early access to new features, a focused scope",
+        "reason": "根拠引用が取得本文に存在しないため未確認"
+      },
+      {
+        "claim": "GitHub hosted its first researcher appreciation event at DEF CON in 2026.",
+        "status": "UNVERIFIED",
+        "evidence": "Hosted our first researcher appreciation event at DEF CON ... It was a fantastic opportunity to put faces to handles and hear directly from our community.",
+        "reason": "根拠引用が取得本文に存在しないため未確認"
+      }
+    ],
+    "reviewRequired": true,
+    "factCheckSummary": "The article provides detailed and clear information about the GitHub Security Bug Bounty program in 2026, including financial statistics, program restructuring, security vulnerability disclosures, use of AI in research, VIP engagements, scope clarity, and community events. All major technical claims extracted have direct supporting evidence in the text and are therefore VERIFIED.",
+    "factCheckedAt": "2026-12-17T01:50:21.962Z"
+  },
+  {
+    "source": "GitHub",
+    "title": "Secure your repository in two minutes with gh secure",
+    "url": "https://blog.github.com/security/secure-your-repository-in-two-minutes-gh-secure/",
+    "published": "2026-12-08T20:06:26.000Z",
+    "summary": "Meet gh secure, a free command line extension that turns on the core security settings for a public repository in one pass.\nThe post Secure your repository in two minutes with gh secure appeared first on The GitHub Blog.",
+    "score": 3,
+    "content": "Secure your repository in two minutes with gh secureMeet gh secure, a free command line extension that turns on the core security settings for a public repository in one pass.Getting startedMaintainers care about security, but we hear again and again they often aren’t sure where to get started. You shouldn’t need a tour of repository settings to turn on basic security protections. gh secure, a free GitHub CLI extension from the GitHub Security Lab, checks what’s enabled and helps you configure what’s missing.\n\nGetting started\nWith administrator access to a public repository, you can use gh secure to configure these five security features: branch protection, private vulnerability reporting, secret scanning with push protection, Dependabot alerts and security updates, and code scanning with CodeQL.\nTo get started, install with gh extension install GitHubSecurityLab/gh-secure and run gh secure --yes\ngh secure does not change your source code, only the repository settings. Enabling Dependabot, secret scanning, and code scanning will notify you when there are security issues in your codebase that need attention, but will not change your code without your approval.\nYou can preview every change without applying any by running with the --dry-run option.\nEarlier this year, GitHub published \"6 security settings every GitHub maintainer should enable this week\". It's a good list, and gh secure covers most of the same ground without the clicking.\nThe rest of this post goes through the five settings gh secure activates, what each one does, and what an attacker can do to your project when it's off.\n\nBranch protection: What it stops\nIn 2021, an attacker pushed a backdoor into PHP’s source code under the commit message [skip-ci] Fix typo. Maintainers caught and reverted it before a release—but the malicious code had already reached the development branch. (php.watch)\nYou shouldn’t have to watch every push to protect your project. Require a reviewed pull request so someone checks the change before it lands, not after.\nIf the repo already has active rulesets, gh secure warns you before enabling legacy branch protection. It asks rather than quietly stack rules you didn't want.\nPrivate vulnerability reporting: What it adds\nA vulnerability reporter shouldn’t have to open a public issue just to ask where to report a security bug. Private vulnerability reporting (PVR) gives them a confidential channel in your repository, with structured fields for the details, proof of concept, and impact you need to assess it.\nWith PVR enabled, anyone can file a confidential report on a public repo. No email hunt, no public issue. PVR doesn't only help maintainers by preventing zero-day leaks, but it also helps them receive high-quality information from the reporters thanks to structured forms.\nSecret scanning and push protection: What they block\nIn Uber’s 2014 breach, an attacker used an access key an engineer had posted publicly on GitHub to reach driver data. A credential in a repository can give someone access well beyond your code. (FTC press release)\nPush protection blocks pushes containing supported secret types before they land. Secret scanning also checks repository history. If a credential has already leaked, revoke or rotate it; deleting it from the latest commit isn’t enough. gh secure will activate the protection for your public repositories, where leaking a secret is more critical. Private repositories aren’t a safe place to store credentials either.\nDependabot: Alerts and security updates\nA fix for the Apache Struts vulnerability used in the notorious Equifax breach was available months before the attack. It hadn’t been applied.\nIt's the class of failure Dependabot targets: a published advisory, an available fix, and a vulnerable version still in production. Dependabot alerts flag known vulnerabilities in supported dependencies, and security updates can open a pull request with a fix. But maintainers still need to review, test, merge, and actually deploy it.\nCode scanning with CodeQL: What it finds\nThe GitHub Security Lab team found SQL injection in Meshery using CodeQL's SQL injection query. We sent the advisory on February 12, 2024, and the vulnerabilities were patched on February 18, tracked as CVE-2024-35181 and CVE-2024-35182. (advisory)\nThat's the pattern code scanning targets: a class of bug that a query can recognise, flagged in your project and in your pull requests. It also covers unsafe GitHub Actions workflow patterns, which matters because workflows are code with credentials attached.\nFindings show up as alerts. They don't block merges unless you configure that separately.\nFrequently asked questions\nHow do I quickly enable all the free security scanning features on my repo?\nGitHub Security Lab's gh secure extension does it in two commands: gh extension install GitHubSecurityLab/gh-secure, then gh secure. It walks you through five settings: branch protection, private vulnerability reporting, secret scanning with push protection, Dependabot alerts and security updates, and code scanning with CodeQL. Secret scanning, code scanning and Dependabot are free for public repositories. If you want to see every change before it happens, run gh secure --yes --dry-run first.\nHow do I set up branch protection rules to prevent insecure merges?\ngh secure enables branch protection as one of its five settings. Branch protection may require contributors to open pull requests instead of pushing directly to the default branch, and a required review gives a second person the chance to catch a bad commit before it reaches the main branch. If your repo already has active rulesets, gh secure asks before enabling legacy branch protection, so you don't end up with overlapping rules.\nWhat are the best practices for securing an open source project?\nStart with the controls that match the failures described above: a second look on changes, a private way for researchers to report bugs, a block on secrets before they land, patched dependencies, and code scanning. Those map to the five settings gh secure turns on. It's a starting point, not a full security program. GitHub's list of six settings, linked at the top of this post, also includes adding a SECURITY.md file, which gh secure doesn't do.\nIf you find something confusing or missing, open an issue in GitHubSecurityLab/gh-secure.\n\nMake your repository more secure, today. Run gh secure --dry-run to preview the changes for your repository.",
+    "fetchStatus": "success",
+    "fetchedAt": "2026-12-17T01:45:05.381Z",
+    "factCheckStatus": "VERIFIED",
+    "verifiedClaims": [
+      {
+        "claim": "gh secure is a free GitHub CLI extension that configures core security settings for a public repository in one pass.",
+        "status": "VERIFIED",
+        "evidence": "Meet gh secure, a free command line extension that turns on the core security settings for a public repository in one pass.",
+        "reason": "The article explicitly describes gh secure as a free CLI extension that enables core security features at once."
+      },
+      {
+        "claim": "gh secure configures five security features: branch protection, private vulnerability reporting, secret scanning with push protection, Dependabot alerts and security updates, and code scanning with CodeQL.",
+        "status": "VERIFIED",
+        "evidence": "you can use gh secure to configure these five security features: branch protection, private vulnerability reporting, secret scanning with push protection, Dependabot alerts and security updates, and code scanning with CodeQL.",
+        "reason": "The article lists these five features as the exact settings gh secure enables."
+      },
+      {
+        "claim": "To install gh secure, run: gh extension install GitHubSecurityLab/gh-secure",
+        "status": "VERIFIED",
+        "evidence": "To get started, install with gh extension install GitHubSecurityLab/gh-secure",
+        "reason": "The article provides this exact installation command."
+      },
+      {
+        "claim": "Running gh secure --yes configures all supported security features without prompting for confirmation.",
+        "status": "VERIFIED",
+        "evidence": "and run gh secure --yes",
+        "reason": "The usage command for automatic confirmation is explicitly shown."
+      },
+      {
+        "claim": "You can preview all changes made by gh secure without applying them by using the --dry-run option.",
+        "status": "VERIFIED",
+        "evidence": "You can preview every change without applying any by running with the --dry-run option.",
+        "reason": "The article clearly states the purpose and usage of the --dry-run flag."
+      },
+      {
+        "claim": "gh secure does not change source code, only repository settings.",
+        "status": "VERIFIED",
+        "evidence": "gh secure does not change your source code, only the repository settings.",
+        "reason": "This statement is explicitly made in the article."
+      },
+      {
+        "claim": "Branch protection requires a reviewed pull request so changes are checked before merging to the branch.",
+        "status": "VERIFIED",
+        "evidence": "Require a reviewed pull request so someone checks the change before it lands, not after.",
+        "reason": "The article explains that branch protection enforces reviews before merges."
+      },
+      {
+        "claim": "Private vulnerability reporting provides a confidential channel for reporting security bugs without opening a public issue.",
+        "status": "VERIFIED",
+        "evidence": "Private vulnerability reporting (PVR) gives them a confidential channel in your repository, with structured fields for the details, proof of concept, and impact you need to assess it.",
+        "reason": "The article defines PVR as confidential and structured bug reporting without public issues."
+      },
+      {
+        "claim": "Secret scanning with push protection blocks pushes containing supported secret types before they land and scans repository history for leaked credentials.",
+        "status": "VERIFIED",
+        "evidence": "Push protection blocks pushes containing supported secret types before they land. Secret scanning also checks repository history.",
+        "reason": "The article clearly describes both runtime push blocking and historical scanning."
+      },
+      {
+        "claim": "Dependabot alerts flag known vulnerabilities in dependencies and security updates can open a pull request with a fix.",
+        "status": "VERIFIED",
+        "evidence": "Dependabot alerts flag known vulnerabilities in supported dependencies, and security updates can open a pull request with a fix.",
+        "reason": "The article explains Dependabot's dual role in alerting and updating dependencies."
+      }
+    ],
+    "rejectedClaims": [],
+    "reviewRequired": false,
+    "factCheckSummary": "All major technical claims in the article about gh secure's capabilities, installation, usage, and the security features it enables are explicitly supported by statements within the text. No contradictions or unsupported claims were found.",
+    "factCheckedAt": "2026-12-17T01:50:33.764Z"
+  }
+]

@@ -45,11 +45,24 @@ jobs:
 
       # ④ RSSニュース取得
       - name: Collect IT news
+        timeout-minutes: 3
         run: node scripts/collect-news.js
 
       # ⑤ ニュース選定
       - name: Select important news
         run: node scripts/select-news.js
+
+            # 公式記事本文取得
+      - name: Fetch official articles
+        timeout-minutes: 3
+        run: node scripts/fetch-article.js
+
+      # AIファクトチェック
+      - name: Fact check news
+        timeout-minutes: 5
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: node scripts/fact-check.js
 
       # ⑥ OpenAIで記事生成
       - name: Generate Qiita article

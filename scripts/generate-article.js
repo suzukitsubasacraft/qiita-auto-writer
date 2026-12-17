@@ -8,11 +8,15 @@ const path = require("path");
 // 設定
 // ========================================
 
-const client = new OpenAI({
-  apiKey: process.env.OPENAI_API_KEY
-});
+const ROOT_DIR = path.resolve(__dirname, "..");
 
-const ROOT_DIR = path.join(__dirname, "..");
+const INPUT_FILE = path.join(
+  ROOT_DIR,
+  "data",
+  "fact-checked-news.json"
+);
+
+const DRAFTS_DIR = path.join(ROOT_DIR, "drafts");
 
 const MODEL = "gpt-4.1-mini";
 
@@ -20,51 +24,150 @@ const MODEL = "gpt-4.1-mini";
 // ファイル読み込み
 // ========================================
 
-function readFile(filePath) {
+function readFile(relativePath) {
   return fs.readFileSync(
-    path.join(ROOT_DIR, filePath),
+    path.join(ROOT_DIR, relativePath),
     "utf8"
   );
 }
 
 // ========================================
-// AIによるニュース要約
+// VERIFIED情報の抽出
 // ========================================
 
-async function summarizeNews(news) {
+function loadVerifiedNews() {
+  if (!fs.existsSync(INPUT_FILE)) {
+    throw new Error(
+      "fact-checked-news.json が見つかりません"
+    );
+  }
 
-  console.log("ニュースの要約を開始します...");
+  const data = JSON.parse(
+    fs.readFileSync(INPUT_FILE, "utf8")
+  );
 
-  const prompt = readFile(
+  if (!Array.isArray(data)) {
+    throw new Error("ニュースデータの形式が不正です");
+  }
+
+  const verifiedNews = [];
+
+  for (const article of data) {
+    // 取得に失敗した記事は除外
+    if (
+      article.fetchStatus !== "success" ||
+      typeof article.content !== "string"
+    ) {
+      continue;
+    }
+
+    const claims = Array.isArray(article.verifiedClaims)
+      ? article.verifiedClaims
+      : [];
+
+    const verifiedClaims = claims
+      .filter((claim) => {
+        if (claim.status !== "VERIFIED") {
+          return false;
+        }
+
+        if (typeof claim.claim !== "string") {
+          return false;
+        }
+
+        if (typeof claim.evidence !== "string") {
+          return false;
+        }
+
+        const evidence = claim.evidence.trim();
+
+        return (
+          evidence.length > 0 &&
+          article.content.includes(evidence)
+        );
+      })
+      .map((claim) => ({
+        claim: claim.claim,
+        evidence: claim.evidence,
+        reason: claim.reason || ""
+      }));
+
+    if (verifiedClaims.length === 0) {
+      continue;
+    }
+
+    verifiedNews.push({
+      title: article.title,
+      source: article.source,
+      url: article.url,
+      published: article.published,
+      verifiedClaims
+    });
+  }
+
+  if (verifiedNews.length === 0) {
+    throw new Error(
+      "確認済みの情報がありません。記事生成を停止します"
+    );
+  }
+
+  return verifiedNews;
+}
+
+// ========================================
+// OpenAI API呼び出し
+// ========================================
+
+async function callOpenAI(client, instructions, input) {
+  const response = await client.responses.create({
+    model: MODEL,
+    instructions,
+    input
+  });
+
+  const text = response.output_text;
+
+  if (!text || !text.trim()) {
+    throw new Error(
+      "OpenAI APIから文章が返されませんでした"
+    );
+  }
+
+  return text.trim();
+}
+
+// ========================================
+// ニュース要約
+// ========================================
+
+async function summarizeNews(client, news) {
+  console.log("確認済みニュースを要約しています...");
+
+  const basePrompt = readFile(
     "prompts/summarize.md"
   );
 
-  const response = await client.responses.create({
-    model: MODEL,
+  const instructions = [
+    basePrompt,
+    "",
+    "追加ルール:",
+    "- VERIFIEDの主張のみを使用する",
+    "- 根拠のない技術情報を追加しない",
+    "- バージョン番号や日付を推測しない",
+    "- 公式記事URLを保持する",
+    "- 不明な情報を補完しない",
+    "- 日本語で出力する"
+  ].join("\n");
 
-    instructions: prompt,
+  const input = JSON.stringify(news, null, 2);
 
-    input: `
-以下のITニュースを日本語で要約してください。
+  const summary = await callOpenAI(
+    client,
+    instructions,
+    input
+  );
 
-${JSON.stringify(news, null, 2)}
-
-注意事項：
-- 各ニュースの重要ポイントを整理
-- 業務システム開発への影響を説明
-- 事実と推測を区別
-- 参考URLを保持
-- 情報が不足する場合は推測で補完しない
-`
-  });
-
-  const summary = response.output_text;
-
-  if (!summary) {
-    throw new Error("ニュース要約に失敗しました");
-  }
-
-  console.log("ニュース要約が完了しました");
+  console.log("ニュース要約完了");
 
   return summary;
 }
@@ -73,63 +176,119 @@ ${JSON.stringify(news, null, 2)}
 // Qiita記事生成
 // ========================================
 
-async function generateArticle(summary) {
-
+async function generateArticle(client, summary, news) {
   console.log("Qiita記事を生成しています...");
 
-  const prompt = readFile(
+  const basePrompt = readFile(
     "prompts/article.md"
   );
 
-  const response = await client.responses.create({
-    model: MODEL,
+  const instructions = [
+    basePrompt,
+    "",
+    "追加ルール:",
+    "- VERIFIEDの情報だけを使用する",
+    "- 根拠のない技術情報を追加しない",
+    "- 未検証の内容を検証済みと書かない",
+    "- 執筆者の体験談を創作しない",
+    "- 不明な情報は推測しない",
+    "- 読者が興味を持つタイトルにする",
+    "- 業務システム開発への影響を説明する",
+    "- Markdown形式で出力する",
+    "- 記事全体をコードブロックで囲まない",
+    "- Markdown本文のみ出力する"
+  ].join("\n");
 
-    instructions: prompt,
+  const input = ["【ニュース要約】",
+    summary,
+    "",
+    "【確認済み情報】",
+    JSON.stringify(news, null, 2)
+  ].join("\n");
 
-    input: `
-以下のニュース要約をもとに、
-Qiita向けのMarkdown記事を作成してください。
+  let article = await callOpenAI(
+    client,
+    instructions,
+    input
+  );
 
-${summary}
+  // Markdownコードフェンスを除去
+  // 正規表現の破損を避けるため文字列処理を使用
+  const lines = article.split(/\r?\n/);
 
-記事作成条件：
+  if (
+    lines.length > 0 &&
+    ["```markdown", "```md", "```"].includes(
+      lines[0].trim().toLowerCase()
+    )
+  ) {
+    lines.shift();
 
-1. タイトルを付ける
-2. ニュースの概要を説明
-3. 技術的な変更点を整理
-4. 業務システム開発への影響を説明
-5. 実務での注意点を記載
-6. 参考資料URLを記載
-
-重要：
-- Markdown形式で出力
-- 1500〜2500文字程度
-- 読者はITエンジニア
-- 未確認情報を断定しない
-- 実際に検証していない内容を検証済みと書かない
-- 執筆者本人の体験談を創作しない
-- Markdown本文のみ出力する
-`
-  });
-
-  let article = response.output_text;
-
-// 先頭・末尾の余分な空白を削除
-article = article.trim();
-
-// Markdownコードブロックを除去
-article = article
-  .replace(/^```(?:markdown|md)?[ \t]*\r?\n/i, "")
-  .replace(/\r?\*```[ \t]*$/, "")
-  .trim();
-
-  if (!article) {
-    throw new Error("記事生成に失敗しました");
+    if (
+      lines.length > 0 &&
+      lines[lines.length - 1].trim() === "```"
+    ) {
+      lines.pop();
+    }
   }
 
-  console.log("Qiita記事生成が完了しました");
+  article = lines.join("\n").trim();
+
+  if (!article.startsWith("# ")) {
+    throw new Error(
+      "生成記事にMarkdownタイトルがありません"
+    );
+  }
+
+  console.log("Qiita記事生成完了");
 
   return article;
+}
+// ========================================
+// 参考資料URLの付与
+// ========================================
+
+function appendReferences(article, news) {
+  // 記事を行単位に分割
+  const lines = article.split("\n");
+
+  // 既存の参考資料見出しを検索
+  const referenceIndex = lines.findIndex((line) => {
+    return line.trim() === "## 参考資料";
+  });
+
+  // 既存の参考資料欄を除去
+  const body = (
+    referenceIndex >= 0
+      ? lines.slice(0, referenceIndex)
+      : lines
+  ).join("\n").trim();
+
+  // 公式記事URLを取得（重複除外）
+  const uniqueUrls = [
+    ...new Set(
+      news
+        .map((item) => item.url)
+        .filter((url) => typeof url === "string" && url.trim())
+    )
+  ];
+
+  // 参考資料一覧を作成
+  const references = uniqueUrls.map((url) => {
+    return "- " + url;
+  });
+
+  // 記事本文と参考資料を結合
+  return [
+    body,
+    "",
+    "---",
+    "",
+    "## 参考資料",
+    "",
+    ...references,
+    ""
+  ].join("\n");
 }
 
 // ========================================
@@ -137,13 +296,7 @@ article = article
 // ========================================
 
 function saveArticle(article) {
-
-  const draftsDir = path.join(
-    ROOT_DIR,
-    "drafts"
-  );
-
-  fs.mkdirSync(draftsDir, {
+  fs.mkdirSync(DRAFTS_DIR, {
     recursive: true
   });
 
@@ -154,10 +307,10 @@ function saveArticle(article) {
     }
   );
 
-  const fileName = `${date}-weekly.md`;
+  const fileName = date + "-weekly.md";
 
   const outputPath = path.join(
-    draftsDir,
+    DRAFTS_DIR,
     fileName
   );
 
@@ -167,8 +320,10 @@ function saveArticle(article) {
     "utf8"
   );
 
-  console.log("記事を保存しました！");
-  console.log(`保存先: ${outputPath}`);
+  console.log("記事保存完了");
+  console.log("保存先:", outputPath);
+
+  return outputPath;
 }
 
 // ========================================
@@ -176,9 +331,8 @@ function saveArticle(article) {
 // ========================================
 
 async function main() {
-
   console.log("================================");
-  console.log("Qiita記事自動生成 開始");
+  console.log("確認済みニュースから記事生成 開始");
   console.log("================================");
 
   if (!process.env.OPENAI_API_KEY) {
@@ -187,30 +341,50 @@ async function main() {
     );
   }
 
-  // ① 選定済みニュース取得
-  const news = JSON.parse(
-    readFile("data/selected-news.json")
+  const client = new OpenAI({
+    apiKey: process.env.OPENAI_API_KEY,
+    timeout: 60000,
+    maxRetries: 2
+  });
+
+  // ① VERIFIED情報を取得
+  const news = loadVerifiedNews();
+
+  console.log("採用ニュース:", news.length, "件");
+
+  const claimCount = news.reduce(
+    (total, article) => {
+      return total + article.verifiedClaims.length;
+    },
+    0
   );
 
-  if (!Array.isArray(news) || news.length === 0) {
-    throw new Error(
-      "選定済みニュースがありません"
-    );
-  }
-
-  console.log(`ニュース取得件数: ${news.length}件`);
+  console.log("確認済み主張:", claimCount, "件");
 
   // ② ニュース要約
-  const summary = await summarizeNews(news);
+  const summary = await summarizeNews(
+    client,
+    news
+  );
 
   // ③ Qiita記事生成
-  const article = await generateArticle(summary);
+  const generatedArticle = await generateArticle(
+    client,
+    summary,
+    news
+  );
 
-  // ④ Markdown保存
-  saveArticle(article);
+  // ④ 参考URLを追加
+  const finalArticle = appendReferences(
+    generatedArticle,
+    news
+  );
+
+  // ⑤ Markdown保存
+  saveArticle(finalArticle);
 
   console.log("================================");
-  console.log("すべての処理が完了しました！");
+  console.log("記事生成が完了しました！");
   console.log("================================");
 }
 
@@ -218,10 +392,9 @@ async function main() {
 // 実行
 // ========================================
 
-main().catch(error => {
-
+main().catch((error) => {
   console.error(
-    "エラーが発生しました:",
+    "記事生成エラー:",
     error.message
   );
 
